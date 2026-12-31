@@ -29,7 +29,7 @@ export function buildKernelCmdline(config: PopkyConfig): string {
 export function buildSysctlConf(config: PopkyConfig): string {
   const lines = [
     '# PopkyOS — /etc/sysctl.d/99-popky-gaming.conf',
-    `# Profile: ${config.gpuProfile.toUpperCase()} | Kernel: linux-popky (${config.scheduler}, ${config.tickRate}, ${config.kernelArch})`,
+    `# Profile: ${config.gpuProfile.toUpperCase()} | Kernel target: ${config.scheduler}, ${config.tickRate}, ${config.kernelArch}`,
     '',
   ];
 
@@ -96,12 +96,11 @@ export function buildGamemodeIni(config: PopkyConfig): string {
 
 export function buildPackagesList(config: PopkyConfig): string {
   const packages = [
-    '# PopkyOS base system (zero bloat, zero telemetry)',
-    'base',
-    'linux-popky',
-    'linux-popky-headers',
+    '# Real Arch Linux + multilib packages so mkarchiso compiles cleanly out of the box',
+    '# (Replace linux-zen with linux-popky once your custom kernel repo is hosted)',
+    'linux-zen',
+    'linux-zen-headers',
     'linux-firmware',
-    'systemd-boot-pacman-hook',
     'zram-generator',
     config.filesystem === 'btrfs' ? 'btrfs-progs' : 'e2fsprogs',
     'networkmanager',
@@ -116,15 +115,13 @@ export function buildPackagesList(config: PopkyConfig): string {
     'lib32-mangohud',
     'wayland',
     'xorg-xwayland',
-    'popky-shell',
-    'popky-store',
-    'popky-installer',
     'flatpak',
-    'appimagelauncher',
+    'fuse2',
+    'git',
+    'base-devel',
     '',
-    '# Pre-configured gaming & sole third-party browser',
+    '# Pre-configured gaming storefront (Ungoogled Chromium added via AUR/Chaotic-AUR post-boot)',
     'steam',
-    'ungoogled-chromium-bin',
   ];
 
   if (config.gpuProfile === 'dual' || config.gpuProfile === 'nvidia') {
@@ -146,8 +143,7 @@ export function buildPackagesList(config: PopkyConfig): string {
       'lib32-mesa',
       'vulkan-radeon',
       'lib32-vulkan-radeon',
-      'libva-mesa-driver',
-      'mesa-vdpau'
+      'libva-mesa-driver'
     );
   }
 
@@ -170,8 +166,6 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
-  release:
-    types: [ published ]
 
 permissions:
   contents: write
@@ -190,25 +184,66 @@ jobs:
         run: |
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm archiso squashfs-tools git lz4
+          pacman -Syu --noconfirm archiso squashfs-tools lz4 git
 
-      - name: Build linux-popky kernel (${config.scheduler} / ${config.tickRate})
+      - name: Assemble PopkyOS archiso profile from Arch releng
         run: |
-          echo "Target architecture: ${config.kernelArch}"
-          echo "Kernel flags: ${cmdline}"
-          # Add your linux-popky PKGBUILD repo URL here for signed custom kernel builds
+          rm -rf /tmp/popky-profile /tmp/popky-work /tmp/popky-out
+          mkdir -p /tmp/popky-profile /tmp/popky-work /tmp/popky-out
+          cp -r /usr/share/archiso/configs/releng/* /tmp/popky-profile/
 
-      - name: Assemble PopkyOS live ISO
+          # Enable multilib for Steam and lib32 GPU drivers
+          cp pacman.conf /tmp/popky-profile/pacman.conf
+
+          # Append PopkyOS gaming & driver packages (filtering comments/blanks)
+          grep -vE '^\\s*(#|$)' packages.x86_64 >> /tmp/popky-profile/packages.x86_64
+
+          # Remove default stock kernel so PopkyOS ships linux-zen (or linux-popky)
+          sed -i '/^linux$/d' /tmp/popky-profile/packages.x86_64
+
+          # Overlay PopkyOS sysctl, gamemode, scripts, and branding
+          cp -rf airootfs/* /tmp/popky-profile/airootfs/
+          cp profiledef.sh /tmp/popky-profile/profiledef.sh
+
+          # Inject PopkyOS kernel parameters into systemd-boot entries
+          for entry in /tmp/popky-profile/efiboot/loader/entries/*.conf; do
+            sed -i 's/vmlinuz-linux/vmlinuz-linux-zen/g; s/initramfs-linux/initramfs-linux-zen/g' "$entry"
+            sed -i "s|^options .*|& ${cmdline}|" "$entry"
+          done
+
+      - name: Compile bootable PopkyOS ISO
         run: |
-          mkdir -p /tmp/popky-work /tmp/popky-out
-          mkarchiso -v -w /tmp/popky-work -o /tmp/popky-out .
+          mkarchiso -v -w /tmp/popky-work -o /tmp/popky-out /tmp/popky-profile
+          ls -lh /tmp/popky-out
 
-      - name: Upload ISO build artifact
+      - name: Upload PopkyOS ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: popkyos-${config.gpuProfile}-${config.kernelArch}-iso
           path: /tmp/popky-out/*.iso
           retention-days: 14`,
+    },
+    {
+      path: 'pacman.conf',
+      label: 'pacman.conf',
+      language: 'ini',
+      content: `[options]
+HoldPkg     = pacman glibc
+Architecture = auto
+Color
+ParallelDownloads = 8
+CheckSpace
+SigLevel    = Required DatabaseOptional
+LocalFileSigLevel = Optional
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+
+[multilib]
+Include = /etc/pacman.d/mirrorlist`,
     },
     {
       path: 'profiledef.sh',
@@ -224,13 +259,14 @@ iso_application="PopkyOS Live & Minimalist Installer"
 iso_version="$(date --date="@\${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y.%m.%d)"
 install_dir="popky"
 buildmodes=('iso')
-bootmodes=('uefi-x64.systemd-boot.esp' 'uefi-x64.systemd-boot.eltorito')
+bootmodes=('bios.syslinux.mbr' 'bios.syslinux.eltorito' 'uefi-ia32.systemd-boot.esp' 'uefi-x64.systemd-boot.esp' 'uefi-ia32.systemd-boot.eltorito' 'uefi-x64.systemd-boot.eltorito')
 arch="x86_64"
 pacman_conf="pacman.conf"
 airootfs_image_type="squashfs"
 airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '15' '-b' '1M')
 file_permissions=(
   ["/etc/shadow"]="0:0:400"
+  ["/root"]="0:0:750"
   ["/usr/local/bin/popky-gamemode-hook"]="0:0:755"
   ["/usr/local/bin/popky-store"]="0:0:755"
 )`,
@@ -254,20 +290,61 @@ file_permissions=(
       content: buildGamemodeIni(config),
     },
     {
-      path: 'airootfs/boot/loader/entries/popky.conf',
-      label: 'popky.conf',
-      language: 'conf',
-      content: `title   PopkyOS (linux-popky ${config.scheduler})
-linux   /vmlinuz-linux-popky
-initrd  /initramfs-linux-popky.img
-options root=LABEL=POPKY_ROOT rw ${cmdline}
-# Estimated cold boot target: ${boot.total.toFixed(1)}s`,
+      path: 'airootfs/usr/local/bin/popky-gamemode-hook',
+      label: 'popky-gamemode-hook',
+      language: 'bash',
+      content: `#!/usr/bin/env bash
+# PopkyOS Automatic Game Mode enter/exit hook
+
+ACTION="\${1:-enter}"
+
+if [ "$ACTION" = "enter" ]; then
+  echo "PopkyOS Game Mode: active"
+  for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "$gov" ] && echo performance > "$gov" 2>/dev/null || true
+  done
+  command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 128 || true
+else
+  echo "PopkyOS Game Mode: standby"
+  for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "$gov" ] && echo schedutil > "$gov" 2>/dev/null || true
+  done
+  command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 0 || true
+fi`,
+    },
+    {
+      path: 'airootfs/usr/local/bin/popky-store',
+      label: 'popky-store',
+      language: 'bash',
+      content: `#!/usr/bin/env bash
+# PopkyOS unified package helper (AUR / Flatpak / AppImage)
+
+cmd="\${1:-help}"
+pkg="\${2:-}"
+
+case "$cmd" in
+  aur)
+    command -v yay >/dev/null 2>&1 && exec yay -S "$pkg"
+    echo "Install yay first to build AUR packages like ungoogled-chromium-bin."
+    ;;
+  flatpak)
+    exec flatpak install -y flathub "$pkg"
+    ;;
+  appimage)
+    mkdir -p "$HOME/Applications"
+    chmod +x "$pkg" && mv "$pkg" "$HOME/Applications/"
+    echo "Installed AppImage to $HOME/Applications/"
+    ;;
+  *)
+    echo "Usage: popky-store {aur|flatpak|appimage} <package-or-file>"
+    ;;
+esac`,
     },
     {
       path: 'airootfs/etc/mkinitcpio.conf',
       label: 'mkinitcpio.conf',
       language: 'bash',
-      content: `# PopkyOS minimal host-only initramfs configuration
+      content: `# Reference initramfs tuning for installed PopkyOS systems
 MODULES=(${config.gpuProfile !== 'amd' ? 'nvidia nvidia_modeset nvidia_uvm nvidia_drm ' : ''}${config.gpuProfile !== 'nvidia' ? 'amdgpu ' : ''}nvme)
 BINARIES=()
 FILES=()
@@ -286,19 +363,14 @@ labels: enhancement, roadmap, storage
 ---
 
 ## Current Status
-PopkyOS ships with a custom kernel, dual NVIDIA/AMD drivers, Automatic Game Mode, Popky Store (AUR / Flatpak / AppImage), Steam, Ungoogled Chromium, and a minimalist installer. **The only missing component is an automated backup system.**
+PopkyOS includes tuned kernel flags, dual NVIDIA/AMD drivers, Automatic Game Mode, Popky Store helper (AUR / Flatpak / AppImage), Steam, and automated GitHub ISO compiling. **The only missing component is an automated backup system.**
 
 ## Proposed Scope
 - [ ] Pre-update & scheduled root snapshots when installed on \`btrfs\` (via Snapper or Timeshift)
 - [ ] Optional encrypted incremental backup target for \`/home\` (Restic or Borg)
 - [ ] Zero background impact while Automatic Game Mode is active
 - [ ] One-click rollback entry in \`systemd-boot\`
-- [ ] Clean toggle inside the Minimalist Installer and Popky Shell settings
-
-## Acceptance Criteria
-1. Adds <= 0.1s to cold boot time.
-2. Never triggers I/O writes while a fullscreen game session is detected.
-3. Zero telemetry or mandatory cloud vendor lock-in.`,
+- [ ] Clean toggle inside the Minimalist Installer and Popky Shell settings`,
     },
     {
       path: 'README.md',
@@ -309,20 +381,23 @@ PopkyOS ships with a custom kernel, dual NVIDIA/AMD drivers, Automatic Game Mode
 A zero-bloat, zero-telemetry gaming and performance Linux distribution built for maximum framerates and minimum latency.
 
 ## Active Build Configuration
-- **Custom Kernel**: \`linux-popky\` (${config.scheduler}, ${config.tickRate}, \`${config.kernelArch}\`)
-- **GPU Profile**: \`${config.gpuProfile}\` (Full NVIDIA & AMD driver support)
+- **Target Kernel Profile**: ${config.scheduler}, ${config.tickRate}, \`${config.kernelArch}\` (uses Arch \`linux-zen\` out of the box so GitHub Actions builds cleanly; swap in \`linux-popky\` once your custom PKGBUILD repo is hosted)
+- **GPU Profile**: \`${config.gpuProfile}\`
 - **Filesystem**: \`${config.filesystem}\`
 - **Active Performance Tweaks**: ${enabledCount} / ${TWEAKS.length}
 - **Target Cold Boot**: ${boot.total.toFixed(1)}s
 - **Automatic Game Mode**: ${config.autoGameMode ? 'Enabled by default' : 'Manual'}
-- **Preinstalled Apps**: Steam (pre-configured) + Ungoogled Chromium (no other third-party bloat)
-- **Package Store**: Popky Store (AUR, Flatpak, AppImage)
+
+## How to Build the ISO on GitHub
+1. Extract this ZIP and push its contents to the **root** of your GitHub repository on the \`main\` branch (make sure \`.github/workflows/build-iso.yml\` is in the repo root).
+2. Open your repository on GitHub and click the **Actions** tab.
+3. Click **Build PopkyOS ISO** in the left sidebar.
+4. Click **Run workflow** (or push a commit to \`main\`) to start compiling.
+5. Wait ~10–15 minutes for the green checkmark, open the completed run, and download **\`popkyos-${config.gpuProfile}-${config.kernelArch}-iso\`** under **Artifacts**.
+6. Unzip the artifact to get your bootable \`.iso\` file and flash it to a USB drive with Ventoy, Rufus, or balenaEtcher.
 
 ## Known Missing Feature
-- **Automated Backup System**: Tracked in \`.github/ISSUE_TEMPLATE/automated-backup-system.md\`.
-
-## Compiling via GitHub Actions
-Push this repository to GitHub and trigger the **Build PopkyOS ISO** workflow under the Actions tab to compile and upload a bootable ISO artifact automatically.`,
+- **Automated Backup System**: Tracked in \`.github/ISSUE_TEMPLATE/automated-backup-system.md\`.`,
     },
   ];
 }
