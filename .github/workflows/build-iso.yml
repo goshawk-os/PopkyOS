@@ -1,0 +1,62 @@
+name: Build PopkyOS ISO
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-popky-iso:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --privileged
+    steps:
+      - name: Checkout PopkyOS repository
+        uses: actions/checkout@v4
+
+      - name: Initialize pacman and install archiso
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm archiso squashfs-tools lz4 git
+
+      - name: Assemble PopkyOS archiso profile from Arch releng
+        run: |
+          rm -rf /tmp/popky-profile /tmp/popky-work /tmp/popky-out
+          mkdir -p /tmp/popky-profile /tmp/popky-work /tmp/popky-out
+          cp -r /usr/share/archiso/configs/releng/* /tmp/popky-profile/
+
+          # Enable multilib for Steam and lib32 GPU drivers
+          cp pacman.conf /tmp/popky-profile/pacman.conf
+
+          # Append PopkyOS gaming & driver packages (filtering comments/blanks)
+          grep -vE '^\s*(#|$)' packages.x86_64 >> /tmp/popky-profile/packages.x86_64
+
+          # Remove default stock kernel so PopkyOS ships linux-zen (or linux-popky)
+          sed -i '/^linux$/d' /tmp/popky-profile/packages.x86_64
+
+          # Overlay PopkyOS sysctl, gamemode, scripts, and branding
+          cp -rf airootfs/* /tmp/popky-profile/airootfs/
+          cp profiledef.sh /tmp/popky-profile/profiledef.sh
+
+          # Inject PopkyOS kernel parameters into systemd-boot entries
+          for entry in /tmp/popky-profile/efiboot/loader/entries/*.conf; do
+            sed -i 's/vmlinuz-linux/vmlinuz-linux-zen/g; s/initramfs-linux/initramfs-linux-zen/g' "$entry"
+            sed -i "s|^options .*|& quiet loglevel=3 rd.udev.log_level=3 preempt=full split_lock_detect=off transparent_hugepage=madvise pcie_aspm.policy=performance usbcore.autosuspend=-1 nowatchdog nmi_watchdog=0 nvidia-drm.modeset=1 nvidia-drm.fbdev=1|" "$entry"
+          done
+
+      - name: Compile bootable PopkyOS ISO
+        run: |
+          mkarchiso -v -w /tmp/popky-work -o /tmp/popky-out /tmp/popky-profile
+          ls -lh /tmp/popky-out
+
+      - name: Upload PopkyOS ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: popkyos-nvidia-x86-64-v3-iso
+          path: /tmp/popky-out/*.iso
+          retention-days: 14
