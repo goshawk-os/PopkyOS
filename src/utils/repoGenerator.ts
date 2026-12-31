@@ -192,21 +192,43 @@ jobs:
           mkdir -p /tmp/popky-profile /tmp/popky-work /tmp/popky-out
           cp -r /usr/share/archiso/configs/releng/* /tmp/popky-profile/
 
-          # Enable multilib for Steam and lib32 GPU drivers
-          cp pacman.conf /tmp/popky-profile/pacman.conf
+          # Locate profile root in case ZIP contents were pushed inside a subfolder
+          FOUND_PKG="$(find . -maxdepth 3 -name 'packages.x86_64' -print -quit)"
+          if [ -n "$FOUND_PKG" ]; then
+            SRC_DIR="$(dirname "$FOUND_PKG")"
+          else
+            SRC_DIR="."
+          fi
+          echo "Using PopkyOS files from: $SRC_DIR"
 
-          # Append PopkyOS gaming & driver packages (filtering comments/blanks)
-          grep -vE '^\\s*(#|$)' packages.x86_64 >> /tmp/popky-profile/packages.x86_64
+          # Enable multilib for Steam and lib32 GPU drivers
+          if [ -f "$SRC_DIR/pacman.conf" ]; then
+            cp "$SRC_DIR/pacman.conf" /tmp/popky-profile/pacman.conf
+          elif ! grep -q '^\\[multilib\\]' /tmp/popky-profile/pacman.conf; then
+            printf '\\n[multilib]\\nInclude = /etc/pacman.d/mirrorlist\\n' >> /tmp/popky-profile/pacman.conf
+          fi
+
+          # Append PopkyOS gaming & driver packages (filtering comments/blanks and duplicates)
+          if [ -f "$SRC_DIR/packages.x86_64" ]; then
+            grep -vE '^\\s*(#|$)' "$SRC_DIR/packages.x86_64" >> /tmp/popky-profile/packages.x86_64
+          fi
 
           # Remove default stock kernel so PopkyOS ships linux-zen (or linux-popky)
           sed -i '/^linux$/d' /tmp/popky-profile/packages.x86_64
+          awk '!seen[$0]++' /tmp/popky-profile/packages.x86_64 > /tmp/popky-profile/packages.x86_64.tmp
+          mv /tmp/popky-profile/packages.x86_64.tmp /tmp/popky-profile/packages.x86_64
 
           # Overlay PopkyOS sysctl, gamemode, scripts, and branding
-          cp -rf airootfs/* /tmp/popky-profile/airootfs/
-          cp profiledef.sh /tmp/popky-profile/profiledef.sh
+          if [ -d "$SRC_DIR/airootfs" ]; then
+            cp -rf "$SRC_DIR/airootfs/"* /tmp/popky-profile/airootfs/
+          fi
+          if [ -f "$SRC_DIR/profiledef.sh" ]; then
+            cp "$SRC_DIR/profiledef.sh" /tmp/popky-profile/profiledef.sh
+          fi
 
           # Inject PopkyOS kernel parameters into systemd-boot entries
           for entry in /tmp/popky-profile/efiboot/loader/entries/*.conf; do
+            [ -f "$entry" ] || continue
             sed -i 's/vmlinuz-linux/vmlinuz-linux-zen/g; s/initramfs-linux/initramfs-linux-zen/g' "$entry"
             sed -i "s|^options .*|& ${cmdline}|" "$entry"
           done
@@ -341,8 +363,8 @@ case "$cmd" in
 esac`,
     },
     {
-      path: 'airootfs/etc/mkinitcpio.conf',
-      label: 'mkinitcpio.conf',
+      path: 'airootfs/etc/popky-mkinitcpio.conf.sample',
+      label: 'popky-mkinitcpio.conf.sample',
       language: 'bash',
       content: `# Reference initramfs tuning for installed PopkyOS systems
 MODULES=(${config.gpuProfile !== 'amd' ? 'nvidia nvidia_modeset nvidia_uvm nvidia_drm ' : ''}${config.gpuProfile !== 'nvidia' ? 'amdgpu ' : ''}nvme)
