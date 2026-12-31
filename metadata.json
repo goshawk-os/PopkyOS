@@ -1,0 +1,6 @@
+{
+  "name": "PopkyOS",
+  "description": "A zero-bloat gaming and performance Linux distribution with a custom kernel, NVIDIA and AMD drivers, automatic game mode, Steam and Ungoogled Chromium pre-configured, unified AUR/Flatpak/AppImage app store, and automated GitHub ISO build studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
