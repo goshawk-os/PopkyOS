@@ -96,11 +96,27 @@ jobs:
       - name: Compile bootable PopkyOS ISO
         run: |
           mkarchiso -v -w /tmp/popky-work -o /tmp/popky-out /tmp/popky-profile
+          cd /tmp/popky-out && sha256sum *.iso > SHA256SUMS.txt
           ls -lh /tmp/popky-out
 
       - name: Upload PopkyOS ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: popkyos-nvidia-amd-x86-64-v3-iso
-          path: /tmp/popky-out/*.iso
+          path: |
+            /tmp/popky-out/*.iso
+            /tmp/popky-out/SHA256SUMS.txt
           retention-days: 14
+
+      - name: Publish PopkyOS ISO to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PopkyOS Latest Build
+          body: |
+            Automated PopkyOS ISO build from `${{ github.sha }}`.
+            Flash the `.iso` to a USB drive with Ventoy, Rufus, or balenaEtcher.
+          files: |
+            /tmp/popky-out/*.iso
+            /tmp/popky-out/SHA256SUMS.txt
+          make_latest: "true"

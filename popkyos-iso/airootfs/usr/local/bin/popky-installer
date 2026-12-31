@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""PopkyOS Minimalist GTK3 Graphical Installer."""
+
+import os
+import re
+import subprocess
+import threading
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+CSS = b"""
+window {
+  background-color: #090A0C;
+  color: #F1F2F4;
+  font-family: Sans;
+}
+.header {
+  background-color: #111317;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 18px 24px;
+}
+.brand {
+  font-size: 20px;
+  font-weight: 700;
+  color: #FFFFFF;
+}
+.subtitle {
+  font-size: 12px;
+  color: #A1A1AA;
+}
+.card {
+  background-color: #111317;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  padding: 18px;
+}
+.step-active {
+  color: #FF5A1F;
+  font-weight: 700;
+}
+.step-idle {
+  color: #71717A;
+}
+.primary-btn {
+  background: #FF5A1F;
+  color: #FFFFFF;
+  border: none;
+  border-radius: 6px;
+  padding: 10px 20px;
+  font-weight: 600;
+}
+.primary-btn:hover {
+  background: #FF6E3A;
+}
+.secondary-btn {
+  background: #1B1E26;
+  color: #E4E4E7;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  padding: 10px 18px;
+}
+entry, combobox button {
+  background: #0B0D11;
+  color: #F4F4F5;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+textview, textview text {
+  background-color: #0B0D10;
+  color: #D4D4D8;
+  font-family: Monospace;
+  font-size: 11px;
+}
+progressbar trough {
+  background-color: #1F232C;
+  border-radius: 6px;
+  min-height: 10px;
+}
+progressbar progress {
+  background-color: #FF5A1F;
+  border-radius: 6px;
+  min-height: 10px;
+}
+"""
+
+
+def run_cmd(cmd: str) -> str:
+    try:
+        out = subprocess.check_output(
+            cmd, shell=True, stderr=subprocess.DEVNULL, text=True
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def detect_disks():
+    raw = run_cmd("lsblk -d -p -n -o NAME,SIZE,MODEL,TYPE")
+    disks = []
+    for line in raw.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 2 and parts[-1] == "disk" and "loop" not in parts[0]:
+            label = f"{parts[0]} ({parts[1]})"
+            if len(parts) == 4:
+                model = parts[2].replace("_", " ").strip()
+                if model:
+                    label = f"{parts[0]} — {parts[1]} {model}"
+            disks.append((parts[0], label))
+    return disks
+
+
+def detect_gpus() -> str:
+    raw = run_cmd("lspci | grep -iE 'vga|3d|display'")
+    if not raw:
+        return "Unable to probe PCI graphics devices"
+    return "\n".join(line.split(": ", 1)[-1] for line in raw.splitlines()[:3])
+
+
+def detect_firmware() -> str:
+    return "UEFI (systemd-boot)" if os.path.isdir("/sys/firmware/efi/efivars") else "BIOS (legacy)"
+
+
+class PopkyInstaller(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="PopkyOS Minimalist Installer")
+        self.set_default_size(860, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            self.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.step = 0
+        self.installing = False
+        self.installed = False
+        self.disks = detect_disks()
+        self.selected_disk = self.disks[0][0] if self.disks else ""
+        self.filesystem = "btrfs"
+        self.gpu_profile = "dual"
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        header.get_style_context().add_class("header")
+        brand = Gtk.Label(label="PopkyOS Installer", xalign=0)
+        brand.get_style_context().add_class("brand")
+        sub = Gtk.Label(
+            label="Zero bloat  ·  Steam + NVIDIA/AMD drivers  ·  Automatic Game Mode",
+            xalign=0,
+        )
+        sub.get_style_context().add_class("subtitle")
+        header.pack_start(brand, False, False, 0)
+        header.pack_start(sub, False, False, 0)
+        root.pack_start(header, False, False, 0)
+
+        # Step bar
+        self.step_labels = []
+        step_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
+        step_bar.set_margin_start(24)
+        step_bar.set_margin_end(24)
+        step_bar.set_margin_top(16)
+        step_bar.set_margin_bottom(8)
+        for idx, name in enumerate(
+            ["01 Welcome", "02 Storage", "03 Drivers & User", "04 Install"]
+        ):
+            lbl = Gtk.Label(label=name, xalign=0)
+            self.step_labels.append(lbl)
+            step_bar.pack_start(lbl, False, False, 0)
+        root.pack_start(step_bar, False, False, 0)
+
+        # Stack pages
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(150)
+        self.stack.set_margin_start(24)
+        self.stack.set_margin_end(24)
+        self.stack.set_margin_top(8)
+        self.stack.set_margin_bottom(12)
+        root.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_welcome_page(), "step0")
+        self.stack.add_named(self._build_storage_page(), "step1")
+        self.stack.add_named(self._build_user_page(), "step2")
+        self.stack.add_named(self._build_install_page(), "step3")
+
+        # Footer buttons
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.set_margin_start(24)
+        footer.set_margin_end(24)
+        footer.set_margin_bottom(20)
+
+        self.status_lbl = Gtk.Label(label="", xalign=0)
+        self.status_lbl.get_style_context().add_class("subtitle")
+        footer.pack_start(self.status_lbl, True, True, 0)
+
+        self.back_btn = Gtk.Button(label="Back")
+        self.back_btn.get_style_context().add_class("secondary-btn")
+        self.back_btn.connect("clicked", self._on_back)
+        footer.pack_start(self.back_btn, False, False, 0)
+
+        self.next_btn = Gtk.Button(label="Continue")
+        self.next_btn.get_style_context().add_class("primary-btn")
+        self.next_btn.connect("clicked", self._on_next)
+        footer.pack_start(self.next_btn, False, False, 0)
+
+        root.pack_start(footer, False, False, 0)
+        self._update_step_ui()
+
+    def _card(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.get_style_context().add_class("card")
+        return box
+
+    def _build_welcome_page(self) -> Gtk.Widget:
+        card = self._card()
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<b>Hardware check</b>")
+        card.pack_start(title, False, False, 0)
+
+        mem_kb = run_cmd("awk '/MemTotal/ {print $2}' /proc/meminfo")
+        ram_gb = f"{int(mem_kb) / 1048576:.1f} GB" if mem_kb.isdigit() else "Unknown"
+        cpu = run_cmd("lscpu | awk -F: '/Model name/ {print $2; exit}'").strip() or "x86_64 CPU"
+
+        info = Gtk.Label(
+            label=(
+                f"Boot mode:  {detect_firmware()}\n"
+                f"Processor:  {cpu}\n"
+                f"Memory:     {ram_gb}\n"
+                f"Graphics:   {detect_gpus()}\n\n"
+                "Included: linux-zen kernel, Steam, GameMode, Gamescope, MangoHud, PipeWire,\n"
+                "and NVIDIA/AMD graphics drivers.\n"
+                "Note: Automated backup snapshots are not yet included in this release."
+            ),
+            xalign=0,
+            yalign=0,
+        )
+        info.set_line_wrap(True)
+        card.pack_start(info, False, False, 4)
+
+        wifi_btn = Gtk.Button(label="Open Terminal (for Wi-Fi via nmtui)")
+        wifi_btn.get_style_context().add_class("secondary-btn")
+        wifi_btn.set_halign(Gtk.Align.START)
+        wifi_btn.connect(
+            "clicked",
+            lambda _b: subprocess.Popen(["xterm", "-e", "nmtui || bash"]),
+        )
+        card.pack_start(wifi_btn, False, False, 8)
+        return card
+
+    def _build_storage_page(self) -> Gtk.Widget:
+        card = self._card()
+        card.pack_start(Gtk.Label(label="Select target drive (this drive will be erased):", xalign=0), False, False, 0)
+
+        self.disk_combo = Gtk.ComboBoxText()
+        if self.disks:
+            for dev, label in self.disks:
+                self.disk_combo.append(dev, label)
+            self.disk_combo.set_active(0)
+        else:
+            self.disk_combo.append("", "No physical disks detected")
+            self.disk_combo.set_active(0)
+        self.disk_combo.connect("changed", self._on_disk_changed)
+        card.pack_start(self.disk_combo, False, False, 0)
+
+        card.pack_start(Gtk.Label(label="Root filesystem:", xalign=0), False, False, 6)
+        self.fs_btrfs = Gtk.RadioButton.new_with_label_from_widget(
+            None, "Btrfs (recommended — ready for future snapshot backups)"
+        )
+        self.fs_ext4 = Gtk.RadioButton.new_with_label_from_widget(
+            self.fs_btrfs, "ext4 (classic, minimal overhead)"
+        )
+        self.fs_btrfs.connect("toggled", lambda b: self._set_fs("btrfs") if b.get_active() else None)
+        self.fs_ext4.connect("toggled", lambda b: self._set_fs("ext4") if b.get_active() else None)
+        card.pack_start(self.fs_btrfs, False, False, 0)
+        card.pack_start(self.fs_ext4, False, False, 0)
+
+        self.wipe_confirm = Gtk.CheckButton(
+            label="I understand all data on the selected drive will be permanently erased."
+        )
+        card.pack_start(self.wipe_confirm, False, False, 10)
+        return card
+
+    def _build_user_page(self) -> Gtk.Widget:
+        card = self._card()
+        card.pack_start(Gtk.Label(label="Graphics driver profile:", xalign=0), False, False, 0)
+        self.gpu_combo = Gtk.ComboBoxText()
+        self.gpu_combo.append("dual", "Dual (NVIDIA Open DKMS + AMD Mesa RADV)")
+        self.gpu_combo.append("nvidia", "NVIDIA Open DKMS only")
+        self.gpu_combo.append("amd", "AMD Mesa RADV / ACO only")
+        self.gpu_combo.set_active(0)
+        self.gpu_combo.connect("changed", lambda c: setattr(self, "gpu_profile", c.get_active_id() or "dual"))
+        card.pack_start(self.gpu_combo, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        self.hostname_entry = Gtk.Entry()
+        self.hostname_entry.set_text("popky-rig")
+        self.username_entry = Gtk.Entry()
+        self.username_entry.set_text("player")
+        self.password_entry = Gtk.Entry()
+        self.password_entry.set_visibility(False)
+        self.password_confirm = Gtk.Entry()
+        self.password_confirm.set_visibility(False)
+
+        rows = [
+            ("Hostname", self.hostname_entry),
+            ("Username", self.username_entry),
+            ("Password", self.password_entry),
+            ("Confirm password", self.password_confirm),
+        ]
+        for idx, (lbl_text, widget) in enumerate(rows):
+            lbl = Gtk.Label(label=lbl_text, xalign=0)
+            widget.set_hexpand(True)
+            grid.attach(lbl, 0, idx, 1, 1)
+            grid.attach(widget, 1, idx, 1, 1)
+        card.pack_start(grid, False, False, 8)
+        return card
+
+    def _build_install_page(self) -> Gtk.Widget:
+        card = self._card()
+        self.summary_lbl = Gtk.Label(label="", xalign=0)
+        card.pack_start(self.summary_lbl, False, False, 0)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_fraction(0.0)
+        card.pack_start(self.progress, False, False, 4)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(260)
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_buf = self.log_view.get_buffer()
+        scroll.add(self.log_view)
+        card.pack_start(scroll, True, True, 0)
+        return card
+
+    def _on_disk_changed(self, combo):
+        self.selected_disk = combo.get_active_id() or ""
+
+    def _set_fs(self, value: str):
+        self.filesystem = value
+
+    def _update_step_ui(self):
+        self.stack.set_visible_child_name(f"step{self.step}")
+        for idx, lbl in enumerate(self.step_labels):
+            ctx = lbl.get_style_context()
+            ctx.remove_class("step-active")
+            ctx.remove_class("step-idle")
+            ctx.add_class("step-active" if idx == self.step else "step-idle")
+        self.back_btn.set_sensitive(self.step > 0 and not self.installing)
+        if self.step < 3:
+            self.next_btn.set_label("Continue")
+            self.next_btn.set_sensitive(not self.installing)
+        else:
+            self.next_btn.set_label("Install PopkyOS")
+            self.next_btn.set_sensitive(not self.installing)
+            self.summary_lbl.set_text(
+                f"Target: {self.selected_disk}  ·  FS: {self.filesystem}  ·  "
+                f"GPU: {self.gpu_profile.upper()}  ·  User: {self.username_entry.get_text()}@{self.hostname_entry.get_text()}"
+            )
+
+    def _on_back(self, _btn):
+        if self.step > 0 and not self.installing:
+            self.step -= 1
+            self.status_lbl.set_text("")
+            self._update_step_ui()
+
+    def _on_next(self, _btn):
+        if self.installing:
+            return
+        if self.installed:
+            subprocess.Popen(["systemctl", "reboot"])
+            return
+        self.status_lbl.set_text("")
+        if self.step == 1:
+            if not self.selected_disk:
+                self.status_lbl.set_text("No target drive selected.")
+                return
+            if not self.wipe_confirm.get_active():
+                self.status_lbl.set_text("Please confirm drive erasure before continuing.")
+                return
+        if self.step == 2:
+            host = self.hostname_entry.get_text().strip()
+            user = self.username_entry.get_text().strip()
+            pw = self.password_entry.get_text()
+            pw2 = self.password_confirm.get_text()
+            if not re.fullmatch(r"[a-zA-Z0-9-]+", host):
+                self.status_lbl.set_text("Hostname may only use letters, numbers, and hyphens.")
+                return
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
+                self.status_lbl.set_text("Username must be lowercase alphanumeric.")
+                return
+            if len(pw) < 4:
+                self.status_lbl.set_text("Password must be at least 4 characters.")
+                return
+            if pw != pw2:
+                self.status_lbl.set_text("Passwords do not match.")
+                return
+
+        if self.step < 3:
+            self.step += 1
+            self._update_step_ui()
+        else:
+            self._start_install()
+
+    def _append_log(self, text: str):
+        end_iter = self.log_buf.get_end_iter()
+        self.log_buf.insert(end_iter, text + "\n")
+        mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
+        self.log_view.scroll_mark_onscreen(mark)
+        return False
+
+    def _set_progress(self, frac: float, label: str):
+        self.progress.set_fraction(frac)
+        self.status_lbl.set_text(label)
+        return False
+
+    def _start_install(self):
+        self.installing = True
+        self._update_step_ui()
+        self.log_buf.set_text("")
+        disk = self.selected_disk
+        fs = self.filesystem
+        gpu = self.gpu_profile
+        hostname = self.hostname_entry.get_text().strip()
+        username = self.username_entry.get_text().strip()
+        password = self.password_entry.get_text()
+
+        def worker():
+            try:
+                is_uefi = os.path.isdir("/sys/firmware/efi/efivars")
+                if not is_uefi:
+                    raise RuntimeError("UEFI boot mode is required by PopkyOS installer.")
+
+                part_prefix = f"{disk}p" if re.search(r"(nvme|mmcblk)\d+$", disk) else disk
+                efi_part = f"{part_prefix}1"
+                root_part = f"{part_prefix}2"
+
+                def exec_step(args, desc, frac):
+                    GLib.idle_add(self._set_progress, frac, desc)
+                    GLib.idle_add(self._append_log, f"> {desc}")
+                    proc = subprocess.Popen(
+                        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        line = line.rstrip()
+                        if line:
+                            GLib.idle_add(self._append_log, line)
+                    rc = proc.wait()
+                    if rc != 0:
+                        raise RuntimeError(f"Step failed ({rc}): {desc}")
+
+                exec_step(
+                    ["parted", "-s", disk, "mklabel", "gpt", "mkpart", "ESP", "fat32", "1MiB", "1025MiB",
+                     "set", "1", "esp", "on", "mkpart", "POPKY_ROOT", "1025MiB", "100%"],
+                    "Partitioning target disk", 0.12
+                )
+                exec_step(["mkfs.fat", "-F32", efi_part], "Formatting EFI partition", 0.22)
+                if fs == "btrfs":
+                    exec_step(["mkfs.btrfs", "-f", "-L", "POPKY_ROOT", root_part], "Formatting Btrfs root", 0.30)
+                else:
+                    exec_step(["mkfs.ext4", "-F", "-L", "POPKY_ROOT", root_part], "Formatting ext4 root", 0.30)
+
+                os.makedirs("/mnt", exist_ok=True)
+                exec_step(["mount", root_part, "/mnt"], "Mounting root partition", 0.36)
+                os.makedirs("/mnt/boot", exist_ok=True)
+                exec_step(["mount", efi_part, "/mnt/boot"], "Mounting EFI partition", 0.40)
+
+                pkgs = [
+                    "base", "linux-zen", "linux-zen-headers", "linux-firmware",
+                    "btrfs-progs" if fs == "btrfs" else "e2fsprogs",
+                    "networkmanager", "pipewire", "pipewire-pulse", "pipewire-alsa",
+                    "wireplumber", "zram-generator", "gamescope", "gamemode",
+                    "lib32-gamemode", "mangohud", "lib32-mangohud", "wayland",
+                    "xorg-xwayland", "flatpak", "steam", "sudo",
+                ]
+                if gpu in ("dual", "nvidia"):
+                    pkgs += ["nvidia-open-dkms", "nvidia-utils", "lib32-nvidia-utils"]
+                if gpu in ("dual", "amd"):
+                    pkgs += ["mesa", "lib32-mesa", "vulkan-radeon", "lib32-vulkan-radeon"]
+
+                exec_step(["pacstrap", "-K", "/mnt", *pkgs], "Installing PopkyOS packages (requires internet)", 0.70)
+                exec_step(["bash", "-c", "genfstab -U /mnt >> /mnt/etc/fstab"], "Generating fstab", 0.78)
+
+                for rel in [
+                    "/etc/sysctl.d/99-popky-gaming.conf",
+                    "/etc/gamemode.ini",
+                    "/usr/local/bin/popky-gamemode-hook",
+                    "/usr/local/bin/popky-store",
+                ]:
+                    if os.path.exists(rel):
+                        dest = f"/mnt{rel}"
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        subprocess.check_call(["cp", "-a", rel, dest])
+
+                with open("/mnt/etc/hostname", "w", encoding="utf-8") as f:
+                    f.write(hostname + "\n")
+                os.makedirs("/mnt/etc/sudoers.d", exist_ok=True)
+                with open("/mnt/etc/sudoers.d/10-wheel", "w", encoding="utf-8") as f:
+                    f.write("%wheel ALL=(ALL:ALL) ALL\n")
+                os.chmod("/mnt/etc/sudoers.d/10-wheel", 0o440)
+
+                exec_step(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager"], "Enabling NetworkManager", 0.84)
+                exec_step(["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel,video,audio", "-s", "/bin/bash", username], "Creating user account", 0.88)
+
+                pw_proc = subprocess.Popen(
+                    ["arch-chroot", "/mnt", "chpasswd"],
+                    stdin=subprocess.PIPE,
+                    text=True,
+                )
+                assert pw_proc.stdin is not None
+                pw_proc.stdin.write(f"{username}:{password}\nroot:{password}\n")
+                pw_proc.stdin.close()
+                if pw_proc.wait() != 0:
+                    raise RuntimeError("Failed to set user password")
+
+                exec_step(["arch-chroot", "/mnt", "bootctl", "install"], "Installing systemd-boot", 0.94)
+                uuid = run_cmd(f"blkid -s UUID -o value {root_part}")
+                os.makedirs("/mnt/boot/loader/entries", exist_ok=True)
+                with open("/mnt/boot/loader/loader.conf", "w", encoding="utf-8") as f:
+                    f.write("default popky.conf\ntimeout 0\neditor no\n")
+                with open("/mnt/boot/loader/entries/popky.conf", "w", encoding="utf-8") as f:
+                    f.write(
+                        "title   PopkyOS\n"
+                        "linux   /vmlinuz-linux-zen\n"
+                        "initrd  /initramfs-linux-zen.img\n"
+                        f"options root=UUID={uuid} rw quiet loglevel=3 preempt=full split_lock_detect=off nowatchdog\n"
+                    )
+
+                GLib.idle_add(self._set_progress, 1.0, "PopkyOS installed. You may reboot now.")
+                GLib.idle_add(self._append_log, "\nInstallation complete. Remove the USB drive and reboot.")
+                GLib.idle_add(self._finish_ui, True)
+            except Exception as exc:
+                GLib.idle_add(self._append_log, f"\nERROR: {exc}")
+                GLib.idle_add(self._set_progress, 0.0, "Installation failed.")
+                GLib.idle_add(self._finish_ui, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_ui(self, ok: bool):
+        self.installing = False
+        self.installed = ok
+        self.back_btn.set_sensitive(not ok)
+        if ok:
+            self.next_btn.set_label("Reboot")
+            self.next_btn.set_sensitive(True)
+        else:
+            self.next_btn.set_sensitive(True)
+        return False
+
+
+if __name__ == "__main__":
+    win = PopkyInstaller()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

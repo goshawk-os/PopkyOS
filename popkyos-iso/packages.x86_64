@@ -21,6 +21,20 @@ fuse2
 git
 base-devel
 
+# Graphical live environment & PopkyOS GTK3 GUI Installer
+xorg-server
+xorg-xinit
+openbox
+xterm
+ttf-dejavu
+python
+python-gobject
+gtk3
+parted
+dosfstools
+arch-install-scripts
+pciutils
+
 # Pre-configured gaming client
 steam
 

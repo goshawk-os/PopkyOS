@@ -236,14 +236,27 @@ jobs:
       - name: Compile bootable PopkyOS ISO
         run: |
           mkarchiso -v -w /tmp/popky-work -o /tmp/popky-out /tmp/popky-profile
+          cd /tmp/popky-out && sha256sum *.iso > SHA256SUMS.txt
           ls -lh /tmp/popky-out
 
       - name: Upload PopkyOS ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: popkyos-${config.gpuProfile}-${config.kernelArch}-iso
-          path: /tmp/popky-out/*.iso
-          retention-days: 14`,
+          path: |
+            /tmp/popky-out/*.iso
+            /tmp/popky-out/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish PopkyOS ISO to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PopkyOS Latest Build
+          files: |
+            /tmp/popky-out/*.iso
+            /tmp/popky-out/SHA256SUMS.txt
+          make_latest: "true"`,
     },
     {
       path: 'pacman.conf',
