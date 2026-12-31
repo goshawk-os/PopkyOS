@@ -99,6 +99,19 @@ jobs:
           cd /tmp/popky-out && sha256sum *.iso > SHA256SUMS.txt
           ls -lh /tmp/popky-out
 
+          rm -rf /tmp/popky-release && mkdir -p /tmp/popky-release
+          ISO_FILE="$(ls /tmp/popky-out/*.iso | head -n1)"
+          ISO_BYTES="$(stat -c%s "$ISO_FILE")"
+          echo "Compiled ISO size: ${ISO_BYTES} bytes"
+          cp /tmp/popky-out/SHA256SUMS.txt /tmp/popky-release/
+          if [ "$ISO_BYTES" -lt 2100000000 ]; then
+            ln "$ISO_FILE" /tmp/popky-release/
+          else
+            echo "ISO exceeds GitHub Release 2 GiB asset limit — splitting into 1900m parts"
+            split -b 1900m "$ISO_FILE" "/tmp/popky-release/$(basename "$ISO_FILE").part."
+          fi
+          ls -lh /tmp/popky-release
+
       - name: Upload PopkyOS ISO artifact
         uses: actions/upload-artifact@v4
         with:
@@ -115,8 +128,7 @@ jobs:
           name: PopkyOS Latest Build
           body: |
             Automated PopkyOS ISO build from `${{ github.sha }}`.
-            Flash the `.iso` to a USB drive with Ventoy, Rufus, or balenaEtcher.
-          files: |
-            /tmp/popky-out/*.iso
-            /tmp/popky-out/SHA256SUMS.txt
+            If a single `.iso` is attached, flash it directly to USB with Ventoy, Rufus, or balenaEtcher.
+            If split `.part.*` files are attached, combine them first (`cat popkyos-*.iso.part.* > popkyos.iso` or `copy /b popkyos-*.iso.part.* popkyos.iso` on Windows).
+          files: /tmp/popky-release/*
           make_latest: "true"

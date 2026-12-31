@@ -1,6 +1,8 @@
-# PopkyOS gaming & performance packages (all real Arch + multilib packages)
+# PopkyOS Live Installer ISO packages (all real Arch packages)
+# Keeps the live ISO lean (<2 GiB) for GitHub Releases & fast USB boot.
+# popky-installer installs steam, linux-zen-headers, nvidia-open-dkms, and lib32-*
+# onto the target drive via pacstrap.
 linux-zen
-linux-zen-headers
 linux-firmware
 zram-generator
 btrfs-progs
@@ -11,15 +13,14 @@ pipewire-alsa
 wireplumber
 gamescope
 gamemode
-lib32-gamemode
 mangohud
-lib32-mangohud
 wayland
 xorg-xwayland
 flatpak
 fuse2
-git
-base-devel
+mesa
+vulkan-radeon
+libva-mesa-driver
 
 # Graphical live environment & PopkyOS GTK3 GUI Installer
 xorg-server
@@ -34,20 +35,3 @@ parted
 dosfstools
 arch-install-scripts
 pciutils
-
-# Pre-configured gaming client
-steam
-
-# NVIDIA graphics stack
-nvidia-open-dkms
-nvidia-utils
-lib32-nvidia-utils
-nvidia-settings
-libva-nvidia-driver
-
-# AMD graphics stack
-mesa
-lib32-mesa
-vulkan-radeon
-lib32-vulkan-radeon
-libva-mesa-driver
