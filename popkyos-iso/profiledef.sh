@@ -19,4 +19,5 @@ file_permissions=(
   ["/usr/local/bin/popky-gamemode-hook"]="0:0:755"
   ["/usr/local/bin/popky-store"]="0:0:755"
   ["/usr/local/bin/popky-installer"]="0:0:755"
+  ["/etc/skel/.config/openbox/autostart"]="0:0:755"
 )

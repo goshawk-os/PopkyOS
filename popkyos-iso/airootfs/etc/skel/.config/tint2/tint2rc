@@ -1,0 +1,30 @@
+# PopkyOS dark minimal tint2 taskbar
+rounded = 0
+border_width = 1
+background_color = #111317 100
+border_color = #272A33 100
+
+rounded = 4
+border_width = 0
+background_color = #FF5A1F 100
+border_color = #FF5A1F 100
+
+panel_items = T S C
+panel_size = 100% 34
+panel_margin = 0 0
+panel_padding = 8 4 8
+panel_background_id = 1
+panel_position = bottom center horizontal
+panel_layer = top
+
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+task_font = DejaVu Sans 10
+task_font_color = #E4E4E7 100
+task_active_background_id = 2
+task_active_font_color = #FFFFFF 100
+
+time1_format = %H:%M
+time1_font = DejaVu Sans Bold 10
+clock_font_color = #F4F4F5 100
+clock_padding = 8 0

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""PopkyOS Minimalist GTK3 Graphical Installer."""
+"""PopkyOS Minimalist GTK3 Offline Graphical Installer."""
 
+import glob
 import os
 import re
-import socket
+import shutil
 import subprocess
 import threading
 import time
@@ -14,24 +15,12 @@ from gi.repository import GLib, Gtk
 
 LOG_PATH = "/tmp/popky-install.log"
 
-MULTILIB_PACMAN_CONF = """[options]
-HoldPkg     = pacman glibc
-Architecture = auto
-Color
-ParallelDownloads = 8
-CheckSpace
-SigLevel    = Required DatabaseOptional
-LocalFileSigLevel = Optional
-
-[core]
-Include = /etc/pacman.d/mirrorlist
-
-[extra]
-Include = /etc/pacman.d/mirrorlist
-
-[multilib]
-Include = /etc/pacman.d/mirrorlist
-"""
+POPKY_CMDLINE = (
+    "quiet loglevel=3 rd.udev.log_level=3 preempt=full split_lock_detect=off "
+    "transparent_hugepage=madvise pcie_aspm.policy=performance "
+    "usbcore.autosuspend=-1 nowatchdog nmi_watchdog=0 "
+    "nvidia-drm.modeset=1 nvidia-drm.fbdev=1 amdgpu.ppfeaturemask=0xffffffff"
+)
 
 CSS = b"""
 window {
@@ -180,15 +169,16 @@ def detect_firmware() -> str:
     return "UEFI (systemd-boot)" if os.path.isdir("/sys/firmware/efi/efivars") else "BIOS (GRUB)"
 
 
-def check_internet(timeout: float = 4.0) -> bool:
-    for host in ("geo.mirror.pkgbuild.com", "archlinux.org", "1.1.1.1"):
-        port = 443 if not host[0].isdigit() else 53
-        try:
-            with socket.create_connection((host, port), timeout=timeout):
-                return True
-        except OSError:
-            continue
-    return False
+def find_squashfs_image() -> str:
+    candidates = [
+        "/run/archiso/bootmnt/popky/x86_64/airootfs.sfs",
+        "/run/archiso/bootmnt/arch/x86_64/airootfs.sfs",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    found = glob.glob("/run/archiso/bootmnt/**/airootfs.sfs", recursive=True)
+    return found[0] if found else ""
 
 
 def wait_for_node(path: str, timeout: float = 10.0) -> bool:
@@ -198,23 +188,6 @@ def wait_for_node(path: str, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.25)
     return False
-
-
-def ensure_multilib_pacman_conf() -> str:
-    """Return path to a pacman.conf guaranteed to have [multilib] enabled."""
-    live_conf = "/etc/pacman.conf"
-    if os.path.exists(live_conf):
-        try:
-            with open(live_conf, "r", encoding="utf-8") as f:
-                content = f.read()
-            if re.search(r"^\s*\[multilib\]", content, re.MULTILINE):
-                return live_conf
-        except OSError:
-            pass
-    tmp_conf = "/tmp/popky-pacman.conf"
-    with open(tmp_conf, "w", encoding="utf-8") as f:
-        f.write(MULTILIB_PACMAN_CONF)
-    return tmp_conf
 
 
 class PopkyInstaller(Gtk.Window):
@@ -246,7 +219,7 @@ class PopkyInstaller(Gtk.Window):
         brand = Gtk.Label(label="PopkyOS Installer", xalign=0)
         brand.get_style_context().add_class("brand")
         sub = Gtk.Label(
-            label="Zero bloat  ·  Steam + NVIDIA/AMD drivers  ·  Automatic Game Mode",
+            label="Offline install  ·  Zero bloat  ·  Steam + NVIDIA/AMD drivers  ·  Automatic Game Mode",
             xalign=0,
         )
         sub.get_style_context().add_class("subtitle")
@@ -329,17 +302,16 @@ class PopkyInstaller(Gtk.Window):
         mem_kb = run_cmd("awk '/MemTotal/ {print $2}' /proc/meminfo")
         ram_gb = f"{int(mem_kb) / 1048576:.1f} GB" if mem_kb.isdigit() else "Unknown"
         cpu = run_cmd("lscpu | awk -F: '/Model name/ {print $2; exit}'").strip() or "x86_64 CPU"
-        net_status = "Online" if check_internet(timeout=2.0) else "Offline (connect Ethernet or Wi-Fi)"
 
         info = Gtk.Label(
             label=(
-                f"Boot mode:  {detect_firmware()}\n"
-                f"Network:    {net_status}\n"
-                f"Processor:  {cpu}\n"
-                f"Memory:     {ram_gb}\n"
-                f"Graphics:   {detect_gpus()}\n\n"
-                "Included: linux-zen kernel, Steam, GameMode, Gamescope, MangoHud, PipeWire,\n"
-                "and NVIDIA/AMD graphics drivers.\n"
+                f"Install mode:  Offline (no internet or Wi-Fi required)\n"
+                f"Boot mode:     {detect_firmware()}\n"
+                f"Processor:     {cpu}\n"
+                f"Memory:        {ram_gb}\n"
+                f"Graphics:      {detect_gpus()}\n\n"
+                "Included out of the box: linux-zen kernel, Steam, GameMode, Gamescope,\n"
+                "MangoHud, PipeWire, and NVIDIA + AMD graphics drivers.\n"
                 "Note: Automated backup snapshots are not yet included in this release."
             ),
             xalign=0,
@@ -348,20 +320,11 @@ class PopkyInstaller(Gtk.Window):
         info.set_line_wrap(True)
         card.pack_start(info, False, False, 4)
 
-        wifi_btn = Gtk.Button(label="Open Terminal (Wi-Fi via iwctl / logs)")
-        wifi_btn.get_style_context().add_class("secondary-btn")
-        wifi_btn.set_halign(Gtk.Align.START)
-        wifi_btn.connect(
-            "clicked",
-            lambda _b: subprocess.Popen(
-                [
-                    "xterm",
-                    "-e",
-                    "bash -c 'echo \"Connect Wi-Fi with: iwctl\"; echo \"Install log: /tmp/popky-install.log\"; exec bash'",
-                ]
-            ),
-        )
-        card.pack_start(wifi_btn, False, False, 8)
+        term_btn = Gtk.Button(label="Open Terminal")
+        term_btn.get_style_context().add_class("secondary-btn")
+        term_btn.set_halign(Gtk.Align.START)
+        term_btn.connect("clicked", lambda _b: subprocess.Popen(["xterm"]))
+        card.pack_start(term_btn, False, False, 8)
         return card
 
     def _build_storage_page(self) -> Gtk.Widget:
@@ -407,8 +370,8 @@ class PopkyInstaller(Gtk.Window):
         card.pack_start(Gtk.Label(label="Graphics driver profile:", xalign=0), False, False, 0)
         self.gpu_combo = Gtk.ComboBoxText()
         self.gpu_combo.append("dual", "Dual (NVIDIA Open DKMS + AMD Mesa RADV)")
-        self.gpu_combo.append("nvidia", "NVIDIA Open DKMS only")
-        self.gpu_combo.append("amd", "AMD Mesa RADV / ACO only")
+        self.gpu_combo.append("nvidia", "NVIDIA Open DKMS")
+        self.gpu_combo.append("amd", "AMD Mesa RADV / ACO (removes NVIDIA packages)")
         self.gpu_combo.set_active(0)
         self.gpu_combo.connect(
             "changed", lambda c: setattr(self, "gpu_profile", c.get_active_id() or "dual")
@@ -552,7 +515,7 @@ class PopkyInstaller(Gtk.Window):
         self.log_buf.set_text("")
         try:
             with open(LOG_PATH, "w", encoding="utf-8") as lf:
-                lf.write("PopkyOS Installer Log\n")
+                lf.write("PopkyOS Offline Installer Log\n")
         except OSError:
             pass
 
@@ -571,12 +534,9 @@ class PopkyInstaller(Gtk.Window):
                 if not os.path.exists(disk):
                     raise RuntimeError(f"Selected disk does not exist: {disk}")
 
-                GLib.idle_add(self._set_progress, 0.04, "Checking internet connection...")
-                if not check_internet(timeout=4.0):
-                    raise RuntimeError(
-                        "No internet connection detected. Go back to Welcome, open Terminal, "
-                        "connect via Ethernet or Wi-Fi (iwctl), and retry."
-                    )
+                sfs_path = find_squashfs_image()
+                if not sfs_path:
+                    raise RuntimeError("Offline system image (airootfs.sfs) not found on boot media.")
 
                 is_uefi = os.path.isdir("/sys/firmware/efi/efivars")
                 part_prefix = f"{disk}p" if re.search(r"(nvme|mmcblk|loop)\d+$", disk) else disk
@@ -600,10 +560,10 @@ class PopkyInstaller(Gtk.Window):
                         raise RuntimeError(f"{desc} failed (exit {rc}){detail}")
                     return rc
 
-                # Release any prior mounts or swap on the target drive
-                exec_step(["umount", "-R", "/mnt"], "Clearing previous /mnt mounts", 0.06, check=False)
-                exec_step(["swapoff", "-a"], "Disabling active swap", 0.07, check=False)
-                exec_step(["wipefs", "-af", disk], f"Clearing signatures on {disk}", 0.09, check=False)
+                # 1. Clear mounts and partition target drive
+                exec_step(["umount", "-R", "/mnt"], "Clearing previous /mnt mounts", 0.04, check=False)
+                exec_step(["swapoff", "-a"], "Disabling active swap", 0.06, check=False)
+                exec_step(["wipefs", "-af", disk], f"Clearing signatures on {disk}", 0.08, check=False)
 
                 if is_uefi:
                     boot_part = f"{part_prefix}1"
@@ -617,7 +577,7 @@ class PopkyInstaller(Gtk.Window):
                             "mkpart", "POPKY_ROOT", "1025MiB", "100%",
                         ],
                         "Partitioning disk (UEFI GPT)",
-                        0.14,
+                        0.12,
                     )
                 else:
                     boot_part = ""
@@ -631,11 +591,11 @@ class PopkyInstaller(Gtk.Window):
                             "mkpart", "POPKY_ROOT", "3MiB", "100%",
                         ],
                         "Partitioning disk (BIOS GPT)",
-                        0.14,
+                        0.12,
                     )
 
-                exec_step(["partprobe", disk], "Reloading partition table", 0.17, check=False)
-                exec_step(["udevadm", "settle"], "Waiting for device nodes", 0.18, check=False)
+                exec_step(["partprobe", disk], "Reloading partition table", 0.15, check=False)
+                exec_step(["udevadm", "settle"], "Waiting for device nodes", 0.16, check=False)
 
                 if is_uefi and not wait_for_node(boot_part):
                     raise RuntimeError(f"EFI partition device did not appear: {boot_part}")
@@ -643,60 +603,110 @@ class PopkyInstaller(Gtk.Window):
                     raise RuntimeError(f"Root partition device did not appear: {root_part}")
 
                 if is_uefi:
-                    exec_step(["mkfs.fat", "-F32", boot_part], "Formatting EFI partition", 0.22)
+                    exec_step(["mkfs.fat", "-F32", boot_part], "Formatting EFI partition", 0.20)
 
                 if fs == "btrfs":
-                    exec_step(["mkfs.btrfs", "-f", "-L", "POPKY_ROOT", root_part], "Formatting Btrfs root", 0.28)
+                    exec_step(["mkfs.btrfs", "-f", "-L", "POPKY_ROOT", root_part], "Formatting Btrfs root", 0.25)
                 else:
-                    exec_step(["mkfs.ext4", "-F", "-L", "POPKY_ROOT", root_part], "Formatting ext4 root", 0.28)
+                    exec_step(["mkfs.ext4", "-F", "-L", "POPKY_ROOT", root_part], "Formatting ext4 root", 0.25)
 
                 os.makedirs("/mnt", exist_ok=True)
-                exec_step(["mount", root_part, "/mnt"], "Mounting root partition", 0.34)
+                exec_step(["mount", root_part, "/mnt"], "Mounting root partition", 0.29)
                 if is_uefi:
                     os.makedirs("/mnt/boot", exist_ok=True)
-                    exec_step(["mount", boot_part, "/mnt/boot"], "Mounting EFI partition", 0.38)
+                    exec_step(["mount", boot_part, "/mnt/boot"], "Mounting EFI partition", 0.32)
 
-                # Ensure clock & multilib pacman configuration before pacstrap
-                exec_step(["timedatectl", "set-ntp", "true"], "Syncing system clock", 0.40, check=False)
-                pacman_conf = ensure_multilib_pacman_conf()
-                exec_step(["pacman", "--config", pacman_conf, "-Sy", "--noconfirm"], "Syncing package databases", 0.44)
-
-                pkgs = [
-                    "base", "linux-zen", "linux-zen-headers", "linux-firmware",
-                    "btrfs-progs" if fs == "btrfs" else "e2fsprogs",
-                    "networkmanager", "pipewire", "pipewire-pulse", "pipewire-alsa",
-                    "wireplumber", "zram-generator", "gamescope", "gamemode",
-                    "lib32-gamemode", "mangohud", "lib32-mangohud", "wayland",
-                    "xorg-xwayland", "flatpak", "steam", "sudo", "ttf-liberation",
-                ]
-                if not is_uefi:
-                    pkgs.append("grub")
-                if gpu in ("dual", "nvidia"):
-                    pkgs += ["nvidia-open-dkms", "nvidia-utils", "lib32-nvidia-utils"]
-                if gpu in ("dual", "amd"):
-                    pkgs += ["mesa", "lib32-mesa", "vulkan-radeon", "lib32-vulkan-radeon"]
-
+                # 2. Extract PopkyOS offline directly from ISO squashfs
                 exec_step(
-                    ["pacstrap", "-C", pacman_conf, "-K", "/mnt", *pkgs],
-                    "Installing PopkyOS packages (this takes a few minutes)",
-                    0.70,
+                    ["unsquashfs", "-f", "-no-progress", "-d", "/mnt", sfs_path],
+                    "Extracting PopkyOS system image offline",
+                    0.58,
                 )
-                exec_step(["bash", "-c", "genfstab -U /mnt >> /mnt/etc/fstab"], "Generating fstab", 0.78)
 
-                # Persist multilib pacman.conf on the installed system
-                os.makedirs("/mnt/etc", exist_ok=True)
-                subprocess.check_call(["cp", "-f", pacman_conf, "/mnt/etc/pacman.conf"])
+                # 3. Copy linux-zen kernel image into /mnt/boot
+                GLib.idle_add(self._set_progress, 0.64, "Installing kernel image")
+                k_candidates = (
+                    glob.glob("/mnt/usr/lib/modules/*/vmlinuz")
+                    + glob.glob("/run/archiso/bootmnt/**/vmlinuz-linux-zen", recursive=True)
+                )
+                if not k_candidates:
+                    raise RuntimeError("Could not locate vmlinuz-linux-zen kernel binary.")
+                os.makedirs("/mnt/boot", exist_ok=True)
+                shutil.copy2(k_candidates[0], "/mnt/boot/vmlinuz-linux-zen")
+                GLib.idle_add(self._append_log, f"> Copied kernel from {k_candidates[0]}")
 
-                for rel in [
-                    "/etc/sysctl.d/99-popky-gaming.conf",
-                    "/etc/gamemode.ini",
-                    "/usr/local/bin/popky-gamemode-hook",
-                    "/usr/local/bin/popky-store",
-                ]:
-                    if os.path.exists(rel):
-                        dest = f"/mnt{rel}"
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        subprocess.check_call(["cp", "-a", rel, dest])
+                # 4. Remove live-ISO-only hooks, root autologin, and auto-launch scripts
+                GLib.idle_add(self._set_progress, 0.68, "Cleaning live-ISO runtime hooks")
+                live_paths = [
+                    "/mnt/etc/systemd/system/getty@tty1.service.d",
+                    "/mnt/etc/systemd/system/cloud-init.target.wants",
+                    "/mnt/etc/systemd/journald.conf.d/volatile-storage.conf",
+                    "/mnt/etc/mkinitcpio.conf.d/archiso.conf",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/pacman-init.service",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/choose-mirror.service",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/reflector.service",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/livecd-talk.service",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/systemd-networkd.service",
+                    "/mnt/etc/systemd/system/multi-user.target.wants/iwd.service",
+                    "/mnt/etc/systemd/system/sockets.target.wants/systemd-networkd.socket",
+                    "/mnt/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service",
+                    "/mnt/etc/systemd/system/etc-pacman.d-gnupg.mount",
+                    "/mnt/etc/systemd/system/local-fs.target.wants/etc-pacman.d-gnupg.mount",
+                    "/mnt/root/.zprofile",
+                    "/mnt/root/.bash_profile",
+                    "/mnt/root/.xinitrc",
+                    "/mnt/etc/sudoers.d/g_wheel",
+                ]
+                for p in live_paths:
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    elif os.path.lexists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+
+                for extra in glob.glob("/mnt/etc/mkinitcpio.conf.d/*archiso*"):
+                    try:
+                        os.unlink(extra)
+                    except OSError:
+                        pass
+
+                # Optional AMD-only trim (offline package removal)
+                if gpu == "amd":
+                    exec_step(
+                        ["arch-chroot", "/mnt", "pacman", "-Rns", "--noconfirm",
+                         "nvidia-open-dkms", "nvidia-utils", "lib32-nvidia-utils",
+                         "nvidia-settings", "libva-nvidia-driver"],
+                        "Trimming NVIDIA driver packages (AMD-only profile)",
+                        0.72,
+                        check=False,
+                    )
+
+                # 5. Write standard installed-system mkinitcpio config & preset
+                with open("/mnt/etc/mkinitcpio.conf", "w", encoding="utf-8") as f:
+                    f.write(
+                        "MODULES=()\n"
+                        "BINARIES=()\n"
+                        "FILES=()\n"
+                        "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)\n"
+                        'COMPRESSION="lz4"\n'
+                    )
+                os.makedirs("/mnt/etc/mkinitcpio.d", exist_ok=True)
+                for old_preset in glob.glob("/mnt/etc/mkinitcpio.d/*.preset"):
+                    try:
+                        os.unlink(old_preset)
+                    except OSError:
+                        pass
+                with open("/mnt/etc/mkinitcpio.d/linux-zen.preset", "w", encoding="utf-8") as f:
+                    f.write(
+                        'ALL_kver="/boot/vmlinuz-linux-zen"\n'
+                        "PRESETS=('default')\n"
+                        'default_image="/boot/initramfs-linux-zen.img"\n'
+                    )
+
+                # 6. Generate fstab, hostname, locale, sudoers, user, and services
+                exec_step(["bash", "-c", "genfstab -U /mnt > /mnt/etc/fstab"], "Generating fstab", 0.76)
 
                 with open("/mnt/etc/hostname", "w", encoding="utf-8") as f:
                     f.write(hostname + "\n")
@@ -706,14 +716,27 @@ class PopkyInstaller(Gtk.Window):
                         "::1       localhost\n"
                         f"127.0.1.1 {hostname}.localdomain {hostname}\n"
                     )
+                with open("/mnt/etc/locale.gen", "a", encoding="utf-8") as f:
+                    f.write("\nen_US.UTF-8 UTF-8\n")
+                with open("/mnt/etc/locale.conf", "w", encoding="utf-8") as f:
+                    f.write("LANG=en_US.UTF-8\n")
 
                 os.makedirs("/mnt/etc/sudoers.d", exist_ok=True)
                 with open("/mnt/etc/sudoers.d/10-wheel", "w", encoding="utf-8") as f:
                     f.write("%wheel ALL=(ALL:ALL) ALL\n")
                 os.chmod("/mnt/etc/sudoers.d/10-wheel", 0o440)
 
-                exec_step(["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager"], "Enabling NetworkManager", 0.84)
-                exec_step(["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel,video,audio", "-s", "/bin/bash", username], "Creating user account", 0.88)
+                exec_step(["arch-chroot", "/mnt", "locale-gen"], "Generating system locales", 0.79, check=False)
+                exec_step(
+                    ["arch-chroot", "/mnt", "systemctl", "enable", "NetworkManager", "lightdm"],
+                    "Enabling NetworkManager and PopkyOS desktop login",
+                    0.82,
+                )
+                exec_step(
+                    ["arch-chroot", "/mnt", "useradd", "-m", "-G", "wheel,video,audio", "-s", "/bin/bash", username],
+                    "Creating user account",
+                    0.85,
+                )
 
                 pw_proc = subprocess.Popen(
                     ["arch-chroot", "/mnt", "chpasswd"],
@@ -727,9 +750,13 @@ class PopkyInstaller(Gtk.Window):
                 if pw_proc.wait() != 0:
                     raise RuntimeError("Failed to set user password")
 
+                # 7. Build clean initramfs offline
+                exec_step(["arch-chroot", "/mnt", "mkinitcpio", "-P"], "Building initramfs", 0.90)
+
+                # 8. Install bootloader offline (UEFI systemd-boot or BIOS GRUB)
                 if is_uefi:
                     exec_step(["arch-chroot", "/mnt", "bootctl", "install"], "Installing systemd-boot", 0.94)
-                    exec_step(["udevadm", "settle"], "Settling UUIDs", 0.95, check=False)
+                    exec_step(["udevadm", "settle"], "Reading partition UUID", 0.95, check=False)
                     uuid = run_cmd(f"blkid -s UUID -o value {root_part}")
                     if not uuid:
                         raise RuntimeError(f"Could not read UUID for {root_part}")
@@ -741,21 +768,33 @@ class PopkyInstaller(Gtk.Window):
                             "title   PopkyOS\n"
                             "linux   /vmlinuz-linux-zen\n"
                             "initrd  /initramfs-linux-zen.img\n"
-                            f"options root=UUID={uuid} rw quiet loglevel=3 preempt=full split_lock_detect=off nowatchdog\n"
+                            f"options root=UUID={uuid} rw {POPKY_CMDLINE}\n"
                         )
                 else:
+                    if os.path.exists("/mnt/etc/default/grub"):
+                        with open("/mnt/etc/default/grub", "r", encoding="utf-8") as f:
+                            grub_cfg = f.read()
+                        grub_cfg = re.sub(
+                            r'^GRUB_CMDLINE_LINUX_DEFAULT=.*$',
+                            f'GRUB_CMDLINE_LINUX_DEFAULT="{POPKY_CMDLINE}"',
+                            grub_cfg,
+                            flags=re.MULTILINE,
+                        )
+                        with open("/mnt/etc/default/grub", "w", encoding="utf-8") as f:
+                            f.write(grub_cfg)
                     exec_step(
                         ["arch-chroot", "/mnt", "grub-install", "--target=i386-pc", disk],
                         "Installing GRUB bootloader (BIOS)",
-                        0.93,
+                        0.94,
                     )
                     exec_step(
                         ["arch-chroot", "/mnt", "grub-mkconfig", "-o", "/boot/grub/grub.cfg"],
                         "Generating GRUB config",
-                        0.96,
+                        0.97,
                     )
 
-                GLib.idle_add(self._set_progress, 1.0, "PopkyOS installed. Remove USB and reboot.")
+                exec_step(["sync"], "Flushing disk caches", 0.99, check=False)
+                GLib.idle_add(self._set_progress, 1.0, "PopkyOS installed offline. Remove USB and reboot.")
                 GLib.idle_add(self._append_log, "\nInstallation complete. Remove the USB drive and reboot.")
                 GLib.idle_add(self._finish_ui, True)
             except Exception as exc:

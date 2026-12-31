@@ -56,8 +56,8 @@ jobs:
             grep -vE '^\s*(#|$)' "$SRC_DIR/packages.x86_64" >> /tmp/popky-profile/packages.x86_64
           fi
 
-          # Replace stock linux kernel with linux-zen (swap to linux-popky once your custom repo is hosted)
-          sed -i '/^linux$/d' /tmp/popky-profile/packages.x86_64
+          # Replace stock linux kernel with linux-zen and strip unneeded releng bloat
+          sed -i -E '/^(linux|brltty|espeakup|livecd-sounds|cloud-init|open-iscsi|nbd|hyperv|open-vm-tools|qemu-guest-agent|virtualbox-guest-utils-nox|broadcom-wl|grml-zsh-config|irssi|lynx|lftp|nmap|mc|testdisk|ddrescue|clonezilla|partclone|fsarchiver|darkhttpd)$/d' /tmp/popky-profile/packages.x86_64
           awk '!seen[$0]++' /tmp/popky-profile/packages.x86_64 > /tmp/popky-profile/packages.x86_64.tmp
           mv /tmp/popky-profile/packages.x86_64.tmp /tmp/popky-profile/packages.x86_64
 
