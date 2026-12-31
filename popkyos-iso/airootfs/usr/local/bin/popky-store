@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# PopkyOS unified package helper (AUR / Flatpak / AppImage)
+
+cmd="${1:-help}"
+pkg="${2:-}"
+
+case "$cmd" in
+  aur)
+    command -v yay >/dev/null 2>&1 && exec yay -S "$pkg"
+    echo "Install yay first to build AUR packages like ungoogled-chromium-bin."
+    ;;
+  flatpak)
+    exec flatpak install -y flathub "$pkg"
+    ;;
+  appimage)
+    mkdir -p "$HOME/Applications"
+    chmod +x "$pkg" && mv "$pkg" "$HOME/Applications/"
+    echo "Installed AppImage to $HOME/Applications/"
+    ;;
+  *)
+    echo "Usage: popky-store {aur|flatpak|appimage} <package-or-file>"
+    ;;
+esac

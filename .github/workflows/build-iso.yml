@@ -15,7 +15,7 @@ jobs:
       image: archlinux:base-devel
       options: --privileged
     steps:
-      - name: Checkout PopkyOS repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Initialize pacman and install archiso
@@ -23,31 +23,75 @@ jobs:
           pacman-key --init
           pacman-key --populate archlinux
           pacman -Syu --noconfirm archiso squashfs-tools lz4 git
+          pacman -Scc --noconfirm
 
       - name: Assemble PopkyOS archiso profile from Arch releng
         run: |
+          set -euo pipefail
           rm -rf /tmp/popky-profile /tmp/popky-work /tmp/popky-out
           mkdir -p /tmp/popky-profile /tmp/popky-work /tmp/popky-out
           cp -r /usr/share/archiso/configs/releng/* /tmp/popky-profile/
 
-          # Enable multilib for Steam and lib32 GPU drivers
-          cp pacman.conf /tmp/popky-profile/pacman.conf
+          # Use popkyos-iso/ if present, otherwise search up to 3 levels for packages.x86_64
+          SRC_DIR=""
+          if [ -d "popkyos-iso" ]; then
+            SRC_DIR="popkyos-iso"
+          else
+            FOUND_PKG="$(find . -maxdepth 3 -name 'packages.x86_64' -print -quit)"
+            if [ -n "$FOUND_PKG" ]; then
+              SRC_DIR="$(dirname "$FOUND_PKG")"
+            fi
+          fi
+          echo "Using PopkyOS profile directory: ${SRC_DIR:-<releng defaults>}"
 
-          # Append PopkyOS gaming & driver packages (filtering comments/blanks)
-          grep -vE '^\s*(#|$)' packages.x86_64 >> /tmp/popky-profile/packages.x86_64
+          # Enable multilib for Steam and lib32 GPU drivers (never fails if pacman.conf is absent)
+          if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/pacman.conf" ]; then
+            cp "$SRC_DIR/pacman.conf" /tmp/popky-profile/pacman.conf
+          elif ! grep -q '^\[multilib\]' /tmp/popky-profile/pacman.conf; then
+            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /tmp/popky-profile/pacman.conf
+          fi
 
-          # Remove default stock kernel so PopkyOS ships linux-zen (or linux-popky)
+          # Append PopkyOS gaming & driver packages (filtering comments/blanks and duplicates)
+          if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/packages.x86_64" ]; then
+            grep -vE '^\s*(#|$)' "$SRC_DIR/packages.x86_64" >> /tmp/popky-profile/packages.x86_64
+          fi
+
+          # Replace stock linux kernel with linux-zen (swap to linux-popky once your custom repo is hosted)
           sed -i '/^linux$/d' /tmp/popky-profile/packages.x86_64
+          awk '!seen[$0]++' /tmp/popky-profile/packages.x86_64 > /tmp/popky-profile/packages.x86_64.tmp
+          mv /tmp/popky-profile/packages.x86_64.tmp /tmp/popky-profile/packages.x86_64
 
-          # Overlay PopkyOS sysctl, gamemode, scripts, and branding
-          cp -rf airootfs/* /tmp/popky-profile/airootfs/
-          cp profiledef.sh /tmp/popky-profile/profiledef.sh
+          # Overlay PopkyOS sysctl, gamemode, scripts, and profiledef.sh
+          if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR/airootfs" ]; then
+            cp -rf "$SRC_DIR/airootfs/"* /tmp/popky-profile/airootfs/
+          fi
+          if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/profiledef.sh" ]; then
+            cp "$SRC_DIR/profiledef.sh" /tmp/popky-profile/profiledef.sh
+          fi
 
-          # Inject PopkyOS kernel parameters into systemd-boot entries
-          for entry in /tmp/popky-profile/efiboot/loader/entries/*.conf; do
-            sed -i 's/vmlinuz-linux/vmlinuz-linux-zen/g; s/initramfs-linux/initramfs-linux-zen/g' "$entry"
-            sed -i "s|^options .*|& quiet loglevel=3 rd.udev.log_level=3 preempt=full split_lock_detect=off transparent_hugepage=madvise pcie_aspm.policy=performance usbcore.autosuspend=-1 nowatchdog nmi_watchdog=0 nvidia-drm.modeset=1 nvidia-drm.fbdev=1|" "$entry"
+          # Point mkinitcpio preset and all bootloaders to linux-zen
+          if [ -f /tmp/popky-profile/airootfs/etc/mkinitcpio.d/linux.preset ]; then
+            sed -i 's/vmlinuz-linux\b/vmlinuz-linux-zen/g; s/initramfs-linux\b/initramfs-linux-zen/g; s/linux\.kver/linux-zen.kver/g' /tmp/popky-profile/airootfs/etc/mkinitcpio.d/linux.preset
+            mv /tmp/popky-profile/airootfs/etc/mkinitcpio.d/linux.preset /tmp/popky-profile/airootfs/etc/mkinitcpio.d/linux-zen.preset
+          fi
+
+          POPKY_CMDLINE="quiet loglevel=3 rd.udev.log_level=3 preempt=full split_lock_detect=off transparent_hugepage=madvise pcie_aspm.policy=performance usbcore.autosuspend=-1 nowatchdog nmi_watchdog=0 nvidia-drm.modeset=1 nvidia-drm.fbdev=1 amdgpu.ppfeaturemask=0xffffffff"
+
+          for f in \
+            /tmp/popky-profile/efiboot/loader/entries/*.conf \
+            /tmp/popky-profile/syslinux/*.cfg \
+            /tmp/popky-profile/grub/*.cfg; do
+            [ -f "$f" ] || continue
+            sed -i 's/vmlinuz-linux\b/vmlinuz-linux-zen/g; s/initramfs-linux\.img/initramfs-linux-zen.img/g' "$f"
           done
+
+          for entry in /tmp/popky-profile/efiboot/loader/entries/*.conf; do
+            [ -f "$entry" ] || continue
+            sed -i "s|^options .*|& ${POPKY_CMDLINE}|" "$entry"
+          done
+
+          # Ensure executable permissions only for files that actually exist
+          chmod +x /tmp/popky-profile/airootfs/usr/local/bin/* 2>/dev/null || true
 
       - name: Compile bootable PopkyOS ISO
         run: |
@@ -57,6 +101,6 @@ jobs:
       - name: Upload PopkyOS ISO artifact
         uses: actions/upload-artifact@v4
         with:
-          name: popkyos-nvidia-x86-64-v3-iso
+          name: popkyos-nvidia-amd-x86-64-v3-iso
           path: /tmp/popky-out/*.iso
           retention-days: 14
